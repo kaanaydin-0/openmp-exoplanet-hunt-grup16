@@ -1,15 +1,19 @@
 # Ötegezegen avı: seri referans BLS ve veri üreticiler.
 # Ortak ölçüm düzeneği ortak/bench.h (değiştirmeden) kullanılır.
-CC      ?= gcc
-CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra
-BENCH   := ../ortak
-PY      ?= python3
+CC       ?= gcc
+CFLAGS   ?= -O3 -march=native -fopenmp -Wall -Wextra
+BENCH    := ../ortak
+PY       ?= python3
+YONTEM   ?= paralel
+EK_FLAGS ?=
 
-all: bls_seri
+all: bls_seri bls_paralel
 
 bls_seri: bls_seri.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
 
+bls_paralel: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) $(EK_FLAGS) -I$(BENCH) -DYONTEM_ADI=\"$(YONTEM)\" -o $@ $< -lm
 # ---------------------------------------------------------------- sentetik girdiler
 # Depoya konmaz; her makinede aynı tohumla aynı dosya üretilir.
 veri: kucuk.lcb G1-ffi.lcb G2-karisik.lcb G3-uzun.lcb D-dogrulama.lcb
@@ -37,7 +41,7 @@ dogrula: bls_seri kucuk.lcb
 	$(PY) degerlendir.py --aday kucuk_seri.csv --gercek kucuk_gercek.csv
 
 clean:
-	rm -f bls_seri *.o
+	rm -f bls_seri bls_paralel *.o
 
 temizle: clean
 	rm -f *.lcb *_gercek.csv *_toi.csv *_seri.csv
