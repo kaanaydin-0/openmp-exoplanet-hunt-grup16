@@ -270,14 +270,22 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
 
     /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
      * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
-    Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double)) };
+    #pragma omp parallel
+    { Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+      };
+
+    #pragma omp for schedule(dynamic, 32) /* 32 yerine 64 de seçilebilir daha düşük seçilmesi yönetim maliyetini yükseltir
+                                       afaki bir yükseliş ise threadleri uzun süre meşgul eder. */
     for (int k = 0; k < nf; k++) {
         double P = 1.0 / (fmin * exp(k * lnadim));
         int j, d; double s, r;
         sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
     }
 
+    free(tb.S);
+    free(tb.C);
+   }
     /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
      * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
      * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
@@ -314,9 +322,14 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     }
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
+    tampon tb_son = {
+      malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+      malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+    };
+
     double P = 1.0 / (fmin * exp(k_en * lnadim));
     int j, d; double s, r;
-    bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r);
+    bls_periyot(tt, x, m, P, a, &tb_son, &j, &d, &s, &r);
     if (j < 0) { j = 0; d = 0; }                     /* geçerli kutu yok (çok kısa eğri) */
     int kk = a->kutu_sure[d];
     c->periyot = P;
@@ -327,7 +340,8 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     c->n_periyot = nf;
     ozellikler(tt, x, m, c);
 
-    free(tb.S); free(tb.C); free(sr); free(srd); free(tt); free(x);
+    free(tb_son.S); free(tb_son.C);
+    free(sr); free(srd); free(tt); free(x);
 }
 
 /* ------------------------------------------------------------------ tüm paket */
