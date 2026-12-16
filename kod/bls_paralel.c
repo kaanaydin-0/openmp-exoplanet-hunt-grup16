@@ -57,6 +57,17 @@ typedef struct {
     double derinlik_tek_ppm, derinlik_cift_ppm, ikincil_ppm;
 } Aday;
 
+typedef struct {
+  double val;
+  int idx;
+} MaxPair;
+
+/* omp_in.val > omp_out.val ise güncelliyor eşitse eşitliği küçükse omp_in.id<omp_out.idx seç */
+#pragma omp declare reduction(argmax_det : MaxPair : \
+    omp_out=(omp_in.val>omp_out.val || \
+             (omp_in.val==omp_out.val && omp_in.idx<omp_out.idx)) ? omp_in : omp_out)\
+    initializer(omp_priv = { -INFINITY,0 })
+
 /* ------------------------------------------------------------------ paket okuma */
 static Yildiz *paket_oku(const char *yol, int *m_out)
 {
@@ -290,6 +301,23 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
      * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
      * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
      * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
+     MaxPair en_iyi={-INFINITY,0}
+     double top = 0.0, top2 = 0.0;
+
+     for (int k = 0; k < nf; k++) {
+       double v=srd[k];
+       top +=v;
+       top2 += v*v;
+       if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
+         en_iyi.val =v;
+         en_iyi.idx = k;
+       }
+     }
+
+     int k_en = en_iyi.idx;
+     double ort= top /nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
+
+
     int na = (nf - 1) / SPEKTRUM_ADIM + 1;
     double *med = malloc((size_t)na * sizeof(double));
     double *srd = malloc((size_t)nf * sizeof(double));
@@ -314,6 +342,8 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
      * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
      * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
+
+
     int k_en = 0;
     double top = 0.0, top2 = 0.0;
     for (int k = 0; k < nf; k++) {
