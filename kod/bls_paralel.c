@@ -322,7 +322,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     }
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
-    tampon tb_son = {
+    Tampon tb_son = {
       malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
       malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
     };
