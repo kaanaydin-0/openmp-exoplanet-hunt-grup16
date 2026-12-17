@@ -338,8 +338,25 @@ static void hepsini_isle(void *arg)
     Is *is = arg;
     /* TODO(OpenMP) [dış paralellik]: yıldız döngüsü. Yıldızların nokta sayısı 1.000 ile 55.000
      * arasında değişir ve maliyet ~ n × periyot sayısıdır: hangi schedule? */
+
+    #if defined(Z1_STATIC)
+
+        #pragma omp parallel for schedule(static)
+    
+    #elif defined (Z1_DYNAMIC_1)
+
+        #pragma omp parallel for schedule(dynamic,1)
+    
+    #elif defined(Z1_GUIDED)
+
+        #pragma omp parallel for schedule(guided)
+    
+    #endif
+    
     for (int k = 0; k < is->m; k++)
         yildiz_ara(&is->y[k], is->a, &is->c[k]);
+
+
 }
 
 /* ------------------------------------------------------------------ çıktı ve karşılaştırma */

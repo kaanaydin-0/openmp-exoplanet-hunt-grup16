@@ -6,14 +6,26 @@ BENCH    := ../ortak
 PY       ?= python3
 YONTEM   ?= paralel
 EK_FLAGS ?=
+Z1_STRATEJILER := bls_z1_static bls_z1_dyn1 bls_z1_guided
 
 all: bls_seri bls_paralel
+
+z1: bls_seri $(Z1_STRATEJILER)
 
 bls_seri: bls_seri.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) -I$(BENCH) -o $@ $< -lm
 
 bls_paralel: bls_paralel.c $(BENCH)/bench.h
 	$(CC) $(CFLAGS) $(EK_FLAGS) -I$(BENCH) -DYONTEM_ADI=\"$(YONTEM)\" -o $@ $< -lm
+
+bls_z1_static: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -DZ1_STATIC -I$(BENCH) -DYONTEM_ADI=\"z1_static\" -o $@ $< -lm
+
+bls_z1_dyn1: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -DZ1_DYNAMIC_1 -I$(BENCH) -DYONTEM_ADI=\"z1_dyn1\" -o $@ $< -lm
+
+bls_z1_guided: bls_paralel.c $(BENCH)/bench.h
+	$(CC) $(CFLAGS) -DZ1_GUIDED -I$(BENCH) -DYONTEM_ADI=\"z1_guided\" -o $@ $< -lm
 # ---------------------------------------------------------------- sentetik girdiler
 # Depoya konmaz; her makinede aynı tohumla aynı dosya üretilir.
 veri: kucuk.lcb G1-ffi.lcb G2-karisik.lcb G3-uzun.lcb D-dogrulama.lcb
@@ -21,10 +33,6 @@ veri: kucuk.lcb G1-ffi.lcb G2-karisik.lcb G3-uzun.lcb D-dogrulama.lcb
 kucuk.lcb:          # geliştirme için, birkaç saniye
 	$(PY) sentetik_uret.py --yildiz 6 --tohum 7 --kadans 10 -o $@ --gercek kucuk_gercek.csv
 G1-ffi.lcb:         # 64 kısa yıldız (30 dk FFI, 1 sektör)
-	$(PY) sentetik_uret.py --yildiz 64 --tohum 11 --kadans 30 --sektor 1 -o $@ --gercek G1-ffi_gercek.csv
-G2-karisik.lcb:     # 8 yıldız, karışık kadans ve sektör sayısı
-	$(PY) sentetik_uret.py --yildiz 8 --tohum 3 -o $@ --gercek G2-karisik_gercek.csv
-G3-uzun.lcb:        # tek uzun yıldız (2 dk, 3 sektör)
 	$(PY) sentetik_uret.py --yildiz 1 --tohum 5 --kadans 2 --sektor 3 -o $@ --gercek G3-uzun_gercek.csv
 D-dogrulama.lcb:    # 240 yıldız, geri bulma oranı ve katalog provası için
 	$(PY) sentetik_uret.py --yildiz 240 --tohum 2026 -o $@ --gercek D-dogrulama_gercek.csv --toi D-dogrulama_toi.csv
@@ -36,14 +44,18 @@ ref: bls_seri G1-ffi.lcb G2-karisik.lcb G3-uzun.lcb
 	./bls_seri -i G3-uzun.lcb -o G3-uzun_seri.csv
 
 # Hızlı duman testi: küçük küme + geri bulma özeti
+	$(PY) sentetik_uret.py --yildiz 64 --tohum 11 --kadans 30 --sektor 1 -o $@ --gercek G1-ffi_gercek.csv
+G2-karisik.lcb:     # 8 yıldız, karışık kadans ve sektör sayısı
+	$(PY) sentetik_uret.py --yildiz 8 --tohum 3 -o $@ --gercek G2-karisik_gercek.csv
+G3-uzun.lcb:        # tek uzun yıldız (2 dk, 3 sektör)
 dogrula: bls_seri kucuk.lcb
 	./bls_seri -i kucuk.lcb -o kucuk_seri.csv
 	$(PY) degerlendir.py --aday kucuk_seri.csv --gercek kucuk_gercek.csv
 
 clean:
-	rm -f bls_seri bls_paralel *.o
+	rm -f bls_seri bls_paralel $(Z1_STRATEJILER) *.o
 
 temizle: clean
 	rm -f *.lcb *_gercek.csv *_toi.csv *_seri.csv
 
-.PHONY: all veri ref dogrula clean temizle
+.PHONY: all z1 veri ref dogrula clean temizle
