@@ -301,8 +301,6 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
      * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
      * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
      * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
-     MaxPair en_iyi={-INFINITY,0}
-     double top = 0.0, top2 = 0.0;
 
      for (int k = 0; k < nf; k++) {
        double v=srd[k];
@@ -343,16 +341,22 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
      * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
      * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
 
-
-    int k_en = 0;
+    MaxPair en_iyi={-INFINITY,0};
     double top = 0.0, top2 = 0.0;
+
+    #pragma omp parallel for reduction(+:top,top2) reduction(argmax_det : en_iyi) schedule(static)
     for (int k = 0; k < nf; k++) {
-        top += srd[k]; top2 += srd[k] * srd[k];
-        if (srd[k] > srd[k_en]) k_en = k;
+        double v=srd[k];
+        top += v;
+        top2 += v*v;
+        if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
+          en_iyi.val =v;
+          en_iyi.idx = k;
     }
+    int k_en = en_iyi.idx;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
-    tampon tb_son = {
+    Tampon tb_son = {
       malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
       malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
     };
