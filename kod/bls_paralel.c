@@ -302,20 +302,6 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
      * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
      * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
 
-     for (int k = 0; k < nf; k++) {
-       double v=srd[k];
-       top +=v;
-       top2 += v*v;
-       if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
-         en_iyi.val =v;
-         en_iyi.idx = k;
-       }
-     }
-
-     int k_en = en_iyi.idx;
-     double ort= top /nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
-
-
     int na = (nf - 1) / SPEKTRUM_ADIM + 1;
     double *med = malloc((size_t)na * sizeof(double));
     double *srd = malloc((size_t)nf * sizeof(double));
@@ -352,7 +338,9 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
         if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
           en_iyi.val =v;
           en_iyi.idx = k;
+          }
     }
+
     int k_en = en_iyi.idx;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
