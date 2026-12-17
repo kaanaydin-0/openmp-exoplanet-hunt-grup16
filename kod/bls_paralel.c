@@ -24,7 +24,6 @@
 #include <string.h>
 #include <omp.h>
 #include "bench.h"
-
 #ifndef YONTEM_ADI
 #define YONTEM_ADI "seri"
 #endif
@@ -278,69 +277,79 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     int kmax = a->kutu_sure[a->nsure - 1];
     int nbmax = (int)ceil(1.0 / fmin / a->kutu_gun) + 1;
     double *sr = malloc((size_t)nf * sizeof(double));
-
-    /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
-     * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
-    #pragma omp parallel
-    { Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
-      };
-
-    #pragma omp for schedule(dynamic, 32) /* 32 yerine 64 de seçilebilir daha düşük seçilmesi yönetim maliyetini yükseltir
-                                       afaki bir yükseliş ise threadleri uzun süre meşgul eder. */
-    for (int k = 0; k < nf; k++) {
-        double P = 1.0 / (fmin * exp(k * lnadim));
-        int j, d; double s, r;
-        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
-    }
-
-    free(tb.S);
-    free(tb.C);
-   }
-    /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
-     * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
-     * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
-     * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
-
+    // Med ve srd değişkenleri paralel dışına çıkarıldı.
     int na = (nf - 1) / SPEKTRUM_ADIM + 1;
     double *med = malloc((size_t)na * sizeof(double));
     double *srd = malloc((size_t)nf * sizeof(double));
-    {
-        double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
-        for (int q = 0; q < na; q++) {
-            int k = q * SPEKTRUM_ADIM;
-            int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
-            int hi = k + SPEKTRUM_YARIM >= nf ? nf - 1 : k + SPEKTRUM_YARIM;
-            memcpy(tp, sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
-            med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
-        }
-        free(tp);
-    }
-    for (int k = 0; k < nf; k++) {
-        int q = k / SPEKTRUM_ADIM;
-        double w = (double)(k - q * SPEKTRUM_ADIM) / SPEKTRUM_ADIM;
-        srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
-    }
-    free(med);
-
-    /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
-     * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
-     * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
 
     MaxPair en_iyi={-INFINITY,0};
     double top = 0.0, top2 = 0.0;
+    /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
+     * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
+    #pragma omp parallel
+    {
+        Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+                };
+    // TODO: dynamic schedule yapılırken 32 yerine false sharinge yakalanmadan en küçük değerden en büyük değere denemeler yapıalcak
+    // Yapılan denemlerde ki en ideal n değeri kullanılacak.
+    // DONE: paralel pragması genişleteilecek. Böylece diğer döngüler için tek tek fork join maliyetinden kurtulacak.
+    // DONE: thread özel private değişkenler ve global değişkenler paralel pragması genişlediği için tekrar ayarlanacak.
+    // DONE: Kullanılan değerler free yapılması gerekenler paralel pragmasınına bağlı olarak tekrar düzenlenecek. 
 
-    #pragma omp parallel for reduction(+:top,top2) reduction(argmax_det : en_iyi) schedule(static)
-    for (int k = 0; k < nf; k++) {
-        double v=srd[k];
-        top += v;
-        top2 += v*v;
-        if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
-          en_iyi.val =v;
-          en_iyi.idx = k;
-          }
+        #pragma omp for schedule(dynamic, 32)   /* 32 yerine 64 de seçilebilir daha düşük seçilmesi yönetim maliyetini yükseltir
+                                           afaki bir yükseliş ise threadleri uzun süre meşgul eder. */
+        for (int k = 0; k < nf; k++) {
+            double P = 1.0 / (fmin * exp(k * lnadim));
+            int j, d; double s, r;
+            sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
+        }
+        free(tb.S);
+        free(tb.C);
+        /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
+        * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
+        * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
+        * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
+       {
+           double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
+           #pragma omp for schedule(static)
+           for (int q = 0; q < na; q++) {
+               int k = q * SPEKTRUM_ADIM;
+               int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
+               int hi = k + SPEKTRUM_YARIM >= nf ? nf - 1 : k + SPEKTRUM_YARIM;
+               memcpy(tp, sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
+               med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
+            }
+            free(tp);
+        }
+        
+        #pragma omp for schedule(static) 
+        for (int k = 0; k < nf; k++) {
+            int q = k / SPEKTRUM_ADIM;
+            double w = (double)(k - q * SPEKTRUM_ADIM) / SPEKTRUM_ADIM;
+            srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
+        }
+        
+
+        
+        /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
+        * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
+        * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
+       
+       
+       #pragma omp for reduction(+:top,top2) reduction(argmax_det : en_iyi) schedule(static)
+       for (int k = 0; k < nf; k++) {
+           double v=srd[k];
+           top += v;
+           top2 += v*v;
+           if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
+               en_iyi.val =v;
+               en_iyi.idx = k;
+            }
+        }
     }
-
+        // free paralel dışına çıkarıldı. Bir kere freelenmesi yeterli
+        free(med);
     int k_en = en_iyi.idx;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
