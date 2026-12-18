@@ -170,7 +170,7 @@ static int onbin(double *tt, float *x, int m, double b)
 }
 
 /* ------------------------------------------------------------------ BLS çekirdeği */
-typedef struct { double *S, *C; } Tampon;    /* katlanmış kutular + önek toplamları */
+typedef struct { double *S, *C; int *idx; } Tampon;    /* katlanmış kutular + önek toplamları + simd indeksleri */
 
 /* Frekans ızgarası: f_k = fmin * (1 + eps)^k, eps = kutu / (2 T). Faz kayması tüm taban
  * boyunca yarım kutuyu geçmez. Her f_k doğrudan k'dan hesaplanır (bağımlılık yok). */
@@ -196,14 +196,21 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     /* Katlama: her nokta bir faz kutusuna eklenir.
      * TODO(OpenMP) [simd]: faz/kutu indeksini ayrı bir döngüde #pragma omp simd ile hesaplayın;
      * saçılımlı toplama (S[b] += ...) ayrı döngüde kalsın. */
+    #pragma omp simd //faz kutusu indeksi hesaplama
     for (int i = 0; i < m; i++) {
-        double u = (tt[i] - t_ref) * f;
-        u -= floor(u);
-        int b = (int)(u * nbf);
-        if (b >= nb) b = nb - 1;
-        S[b + 1] += x[i];
-        C[b + 1] += 1.0;
-    }
+    double u = (tt[i] - t_ref) * f;
+    u -= floor(u);
+    int b = (int)(u * nbf);
+    idx[i] = (b >= nb) ? (nb-1) : b;
+}
+    //saçılımlı toplama
+    for (int i = 1; i < m; i++) {
+    int b = idx[i];
+    S[b+1] += x[i];
+    C[b+1] += 1.0;
+}
+
+
     /* Halka sarması için ilk kmax kutuyu sona kopyala, sonra önek toplamı al. */
     for (int b = 0; b < kmax; b++) { S[nb + 1 + b] = S[1 + b]; C[nb + 1 + b] = C[1 + b]; }
     for (int b = 1; b <= nb + kmax; b++) { S[b] += S[b - 1]; C[b] += C[b - 1]; }
@@ -215,11 +222,29 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
         int k = a->kutu_sure[d];
         if (k > a->qmax * nb) break;
         /* TODO(OpenMP) [simd]: bu iç döngü dallanmasız yazılırsa vektörleşir (max indirgemesi). */
+        // her j için gücü koşulsuz  (?:) hesaplayıp max indirge
+        double en_d = 0.0;
+        #pragma omp simd reduction(max : en_d)
         for (int j = 0; j < nb; j++) {
-            double s = S[j + k] - S[j], r = C[j + k] - C[j];
-            if (s < 0.0 && r >= 3.0 && r < N) {
-                double q = r * (N - r);              /* bölme yalnız iyileşmede */
-                if (s * s > en * q) { en = s * s / q; *j_en = j; *d_en = d; *s_en = s; *r_en = r; }
+        double s = S[j+k] - S[j];
+        double r = C[j+k] - C[j];
+        int gecerli = (s < 0.0) & (r >= 3.0) & (r < N);
+        double q = r * (N-r);
+        double guc = gecerli ? ((s*s)/q):0.0;
+        en_d = (guc > en_d) ? guc : en_d;
+        }
+        // d en iyiyi geçtiyse ()_en değerlerini bul
+        if (en_d > en) {
+            for (int j = 0; j < nb; j++) {
+                double s = S[j+k] - S[j];
+                double r = C[j+k] - C[j];
+                if (s <0.0 && r >= 3.0 && r < N) {
+                    double q = r * (N-r);
+                    if (s*s > en*q){
+                        en = (s*s)/q;
+                        *j_en = j; *d_en = d; *s_en = s; *r_en = r;
+                    }
+                }
             }
         }
     }
@@ -289,7 +314,8 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     #pragma omp parallel
     {
         Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+                  malloc((size_t)m * sizeof(int)
                 };
     // TODO: dynamic schedule yapılırken 32 yerine false sharinge yakalanmadan en küçük değerden en büyük değere denemeler yapıalcak
     // Yapılan denemlerde ki en ideal n değeri kullanılacak.
@@ -306,6 +332,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
         }
         free(tb.S);
         free(tb.C);
+        free(tb.idx);
         /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
         * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
         * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
@@ -355,7 +382,8 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
 
     Tampon tb_son = {
       malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-      malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+      malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+      malloc((size_t)m * sizeof(int))
     };
 
     double P = 1.0 / (fmin * exp(k_en * lnadim));
@@ -371,7 +399,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     c->n_periyot = nf;
     ozellikler(tt, x, m, c);
 
-    free(tb_son.S); free(tb_son.C);
+    free(tb_son.S); free(tb_son.C); free(tb_son.idx);
     free(sr); free(srd); free(tt); free(x);
 }
 
