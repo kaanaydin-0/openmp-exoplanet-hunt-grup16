@@ -24,6 +24,7 @@
 #include <string.h>
 #include <omp.h>
 #include "bench.h"
+#include <limits.h>
 #ifndef YONTEM_ADI
 #define YONTEM_ADI "seri"
 #endif
@@ -65,7 +66,7 @@ typedef struct {
 #pragma omp declare reduction(argmax_det : MaxPair : \
     omp_out=(omp_in.val>omp_out.val || \
              (omp_in.val==omp_out.val && omp_in.idx<omp_out.idx)) ? omp_in : omp_out)\
-    initializer(omp_priv = { -INFINITY,0 })
+    initializer(omp_priv = { -INFINITY,INT_MAX })
 
 /* ------------------------------------------------------------------ paket okuma */
 static Yildiz *paket_oku(const char *yol, int *m_out)
@@ -262,7 +263,7 @@ static void ozellikler(const double *tt, const float *x, int m, Aday *c)
 }
 
 /* Tek yıldızın tüm işi: detrend + BLS + aday özellikleri. */
-static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
+static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Tampon *tb_havuz)
 {
     double *tt = malloc((size_t)y->n * sizeof(double));
     float *x = malloc((size_t)y->n * sizeof(float));
@@ -274,94 +275,60 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
 
     double taban = tt[m - 1] - tt[0], fmin, lnadim;
     int nf = izgara(a, taban, &fmin, &lnadim);
-    int kmax = a->kutu_sure[a->nsure - 1];
-    int nbmax = (int)ceil(1.0 / fmin / a->kutu_gun) + 1;
     double *sr = malloc((size_t)nf * sizeof(double));
-    // Med ve srd değişkenleri paralel dışına çıkarıldı.
     int na = (nf - 1) / SPEKTRUM_ADIM + 1;
     double *med = malloc((size_t)na * sizeof(double));
     double *srd = malloc((size_t)nf * sizeof(double));
 
-    MaxPair en_iyi={-INFINITY,0};
+    int nt = omp_get_num_threads();
+
+    #pragma omp taskloop num_tasks(4 * nt)
+    for (int k = 0; k < nf; k++) {
+        Tampon *tb = &tb_havuz[omp_get_thread_num()];
+        double P = 1.0 / (fmin * exp(k * lnadim));
+        int j, d; double s, r;
+        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, tb, &j, &d, &s, &r));
+    }
+
+    #pragma omp taskloop num_tasks(4 * nt)
+    for (int q = 0; q < na; q++) {
+        double tp[2 * SPEKTRUM_YARIM + 1];
+        int k = q * SPEKTRUM_ADIM;
+        int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
+        int hi = k + SPEKTRUM_YARIM >= nf ? nf - 1 : k + SPEKTRUM_YARIM;
+        memcpy(tp, sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
+        med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
+    }
+
+    #pragma omp taskloop num_tasks(2 * nt)
+    for (int k = 0; k < nf; k++) {
+        int q = k / SPEKTRUM_ADIM;
+        double w = (double)(k - q * SPEKTRUM_ADIM) / SPEKTRUM_ADIM;
+        srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
+    }
+
+    MaxPair en_iyi = { -INFINITY, INT_MAX };
     double top = 0.0, top2 = 0.0;
-    /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
-     * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
-    #pragma omp parallel
-    {
-        Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
-                };
-    // TODO: dynamic schedule yapılırken 32 yerine false sharinge yakalanmadan en küçük değerden en büyük değere denemeler yapıalcak
-    // Yapılan denemlerde ki en ideal n değeri kullanılacak.
-    // DONE: paralel pragması genişleteilecek. Böylece diğer döngüler için tek tek fork join maliyetinden kurtulacak.
-    // DONE: thread özel private değişkenler ve global değişkenler paralel pragması genişlediği için tekrar ayarlanacak.
-    // DONE: Kullanılan değerler free yapılması gerekenler paralel pragmasınına bağlı olarak tekrar düzenlenecek. 
-
-        #pragma omp for schedule(dynamic, 32)   /* 32 yerine 64 de seçilebilir daha düşük seçilmesi yönetim maliyetini yükseltir
-                                           afaki bir yükseliş ise threadleri uzun süre meşgul eder. */
-        for (int k = 0; k < nf; k++) {
-            double P = 1.0 / (fmin * exp(k * lnadim));
-            int j, d; double s, r;
-            sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
-        }
-        free(tb.S);
-        free(tb.C);
-        /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
-        * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
-        * değerler doğrusal ara değerlenir ve SR'den çıkarılır. argmax ve SDE düzeltilmiş spektrumdan.
-        * TODO(OpenMP) [iç paralellik]: q döngüsü bağımsızdır; tampon thread'e özel olmalı. */
-       {
-           double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
-           #pragma omp for schedule(static)
-           for (int q = 0; q < na; q++) {
-               int k = q * SPEKTRUM_ADIM;
-               int lo = k - SPEKTRUM_YARIM < 0 ? 0 : k - SPEKTRUM_YARIM;
-               int hi = k + SPEKTRUM_YARIM >= nf ? nf - 1 : k + SPEKTRUM_YARIM;
-               memcpy(tp, sr + lo, (size_t)(hi - lo + 1) * sizeof(double));
-               med[q] = secim_d(tp, hi - lo + 1, (hi - lo + 1) / 2);
-            }
-            free(tp);
-        }
-        
-        #pragma omp for schedule(static) 
-        for (int k = 0; k < nf; k++) {
-            int q = k / SPEKTRUM_ADIM;
-            double w = (double)(k - q * SPEKTRUM_ADIM) / SPEKTRUM_ADIM;
-            srd[k] = sr[k] - (q + 1 < na ? (1.0 - w) * med[q] + w * med[q + 1] : med[q]);
-        }
-        
-
-        
-        /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
-        * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
-        * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
-       
-       
-       #pragma omp for reduction(+:top,top2) reduction(argmax_det : en_iyi) schedule(static)
-       for (int k = 0; k < nf; k++) {
-           double v=srd[k];
-           top += v;
-           top2 += v*v;
-           if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)){
-               en_iyi.val =v;
-               en_iyi.idx = k;
-            }
+    #pragma omp taskloop num_tasks(2 * nt) reduction(+:top, top2) reduction(argmax_det:en_iyi)
+    for (int k = 0; k < nf; k++) {
+        double v = srd[k];
+        top += v;
+        top2 += v * v;
+        if (v > en_iyi.val || (v == en_iyi.val && k < en_iyi.idx)) {
+            en_iyi.val = v;
+            en_iyi.idx = k;
         }
     }
-        // free paralel dışına çıkarıldı. Bir kere freelenmesi yeterli
-        free(med);
+
+    free(med);
     int k_en = en_iyi.idx;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
-    Tampon tb_son = {
-      malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-      malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
-    };
-
+    Tampon *tb_son = &tb_havuz[omp_get_thread_num()];
     double P = 1.0 / (fmin * exp(k_en * lnadim));
     int j, d; double s, r;
-    bls_periyot(tt, x, m, P, a, &tb_son, &j, &d, &s, &r);
-    if (j < 0) { j = 0; d = 0; }                     /* geçerli kutu yok (çok kısa eğri) */
+    bls_periyot(tt, x, m, P, a, tb_son, &j, &d, &s, &r);
+    if (j < 0) { j = 0; d = 0; }
     int kk = a->kutu_sure[d];
     c->periyot = P;
     c->sure_saat = kk * a->kutu_gun * 24.0;
@@ -371,7 +338,6 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     c->n_periyot = nf;
     ozellikler(tt, x, m, c);
 
-    free(tb_son.S); free(tb_son.C);
     free(sr); free(srd); free(tt); free(x);
 }
 
@@ -381,10 +347,35 @@ typedef struct { const Yildiz *y; int m; const Ayar *a; Aday *c; } Is;
 static void hepsini_isle(void *arg)
 {
     Is *is = arg;
-    /* TODO(OpenMP) [dış paralellik]: yıldız döngüsü. Yıldızların nokta sayısı 1.000 ile 55.000
-     * arasında değişir ve maliyet ~ n × periyot sayısıdır: hangi schedule? */
-    for (int k = 0; k < is->m; k++)
-        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+    if (is->m <= 0) return;
+
+    int kmax   = is->a->kutu_sure[is->a->nsure - 1];
+    int nb_ust = (int)ceil(is->a->pmax / is->a->kutu_gun) + 2;
+    size_t kap = (size_t)(nb_ust + kmax + 2);
+
+    int max_p = omp_get_max_threads();
+    Tampon *tb_havuz = malloc((size_t)max_p * sizeof *tb_havuz);
+
+    #pragma omp parallel
+    {
+        int tid = omp_get_thread_num();
+        tb_havuz[tid].S = malloc(kap * sizeof(double));
+        tb_havuz[tid].C = malloc(kap * sizeof(double));
+        #pragma omp barrier
+
+        #pragma omp single
+        {
+            for (int k = 0; k < is->m; k++) {
+                #pragma omp task firstprivate(k)
+                yildiz_ara(&is->y[k], is->a, &is->c[k], tb_havuz);
+            }
+        }
+
+        free(tb_havuz[tid].S);
+        free(tb_havuz[tid].C);
+    }
+
+    free(tb_havuz);
 }
 
 /* ------------------------------------------------------------------ çıktı ve karşılaştırma */
