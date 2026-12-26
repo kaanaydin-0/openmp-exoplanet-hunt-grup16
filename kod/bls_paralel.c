@@ -379,82 +379,53 @@ static int lpt_karsilastir(const void *a, const void *b)
 static void hepsini_isle(void *arg)
 {
     Is *is = arg;
-    int m = is->m;
-    int nt = omp_get_max_threads();
+    if (is->m <= 0) return;
 
-    //
-    int nmax=0;
-    double taban_max=0.0;
-    for (int k=0; k<m;k++){
-      if (is->y[k].n>nmax)nmax=is->y[k].n;
-      double tb = is->y[k].t[is->y[k].n -1] - is->y[k].t[0];
-      if (tb>taban_max) taban_max=tb;
+    int kmax   = is->a->kutu_sure[is->a->nsure - 1];
+    int nb_ust = (int)ceil(is->a->pmax / is->a->kutu_gun) + 2;
+    size_t kap = (size_t)(nb_ust + kmax + 2);
+
+    int n_maks = 0;
+    YildizMaliyet *sira = malloc((size_t)is->m * sizeof *sira);
+    for (int k = 0; k < is->m; k++) {
+        int n = is->y[k].n;
+        if (n > n_maks) n_maks = n;
+        double T = (n > 1) ? (is->y[k].t[n - 1] - is->y[k].t[0]) : 0.0;
+        sira[k].idx = k;
+        sira[k].maliyet = (double)n * T;
     }
-    double pmax_eff = is->a->pmax < 0.5 * taban_max ? is->a->pmax : 0.5 * taban_max;
-    int nbmax = (int)ceil(pmax_eff/is->a->kutu_gun)+1;
-    int kmax = is->a->kutu_sure[is->a->nsure -1];
+    if (is->m > 1)
+        qsort(sira, (size_t)is->m, sizeof *sira, lpt_karsilastir);
 
-    Tampon *tb_havuz = malloc((size_t)nt * sizeof(*tb_havuz));
-    for (int t=0; t<nt; t++){
-      tb_havuz[t].S = malloc((size_t)(nbmax+kmax+2)*sizeof(double));
-      tb_havuz[t].C = malloc((size_t)(nbmax+kmax+2)*sizeof(double));
-      tb_havuz[t].idx = malloc((size_t)nmax*sizeof(int));
-    }
+    size_t n_kap = n_maks > 0 ? (size_t)n_maks : 1;
 
-    //
-    if (m==1){
-      //
-      #pragma omp parallel
+    int max_p = omp_get_max_threads();
+    Tampon *tb_havuz = malloc((size_t)max_p * sizeof *tb_havuz);
+
+    #pragma omp parallel
+    {
+        int tid = omp_get_thread_num();
+        tb_havuz[tid].S   = malloc(kap * sizeof(double));
+        tb_havuz[tid].C   = malloc(kap * sizeof(double));
+        tb_havuz[tid].idx = malloc(n_kap * sizeof(int));
+        #pragma omp barrier
+
+        #pragma omp single
         {
-          #pragma omp single
-          yildiz_ara(&is->y[0], is->a, &is->c[0], tb_havuz);
+            for (int i = 0; i < is->m; i++) {
+                int idx = sira[i].idx;
+                #pragma omp task firstprivate(idx)
+                yildiz_ara(&is->y[idx], is->a, &is->c[idx], tb_havuz);
+            }
         }
 
-    } else {
+        free(tb_havuz[tid].S);
+        free(tb_havuz[tid].C);
+        free(tb_havuz[tid].idx);
+    }
 
-        #ifdef LPT_KULLAN
-                YildizMaliyet *sira = malloc((size_t)m * sizeof(*sira));
-                for (int k = 0; k < m; k++) {
-                    int n = is->y[k].n;
-                    double T = (n > 1) ? (is->y[k].t[n - 1] - is->y[k].t[0]) : 0.0;
-                    sira[k].idx = k;
-                    sira[k].maliyet = (double)n * T;
-                }
-                qsort(sira, (size_t)m, sizeof(*sira), lpt_karsilastir);
-
-        #pragma omp parallel for schedule(dynamic, 1)
-                for (int i = 0; i < m; i++) {
-                    int idx = sira[i].idx;
-                    yildiz_ara(&is->y[idx], is->a, &is->c[idx], tb_havuz);
-                }
-                free(sira);
-
-        #elif defined(SCH_STATIC)
-                /* Z1 static karşılaştırması */
-        #pragma omp parallel for schedule(static)
-                for (int k = 0; k < m; k++)
-                    yildiz_ara(&is->y[k], is->a, &is->c[k], tb_havuz);
-
-        #elif defined(SCH_GUIDED)
-                /* Z1 guided karşılaştırması */
-        #pragma omp parallel for schedule(guided)
-                for (int k = 0; k < m; k++)
-                    yildiz_ara(&is->y[k], is->a, &is->c[k], tb_havuz);
-
-        #else
-                /* Z1-İ2 karşılaştırması */
-        #pragma omp parallel for schedule(dynamic, 1)
-                for (int k = 0; k < m; k++)
-                    yildiz_ara(&is->y[k], is->a, &is->c[k], tb_havuz);
-        #endif
-            }
-
-        for(int t=0; t<nt; t++){
-          free(tb_havuz[t].S);
-          free(tb_havuz[t].C);
-          free(tb_havuz[t].idx);
-         }
-         free(tb_havuz);
+    free(tb_havuz);
+    free(sira);
 }
 /* ------------------------------------------------------------------ çıktı ve karşılaştırma */
 static void csv_yaz(const char *yol, const Aday *c, int m)
