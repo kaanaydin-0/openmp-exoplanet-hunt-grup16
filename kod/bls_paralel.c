@@ -171,7 +171,7 @@ static int onbin(double *tt, float *x, int m, double b)
 }
 
 /* ------------------------------------------------------------------ BLS çekirdeği */
-typedef struct { double *S, *C; int *idx; } Tampon;    /* katlanmış kutular + önek toplamları + simd indeksleri */
+typedef struct { double *S, *C; } Tampon;    /* katlanmış kutular + önek toplamları */
 
 /* Frekans ızgarası: f_k = fmin * (1 + eps)^k, eps = kutu / (2 T). Faz kayması tüm taban
  * boyunca yarım kutuyu geçmez. Her f_k doğrudan k'dan hesaplanır (bağımlılık yok). */
@@ -191,24 +191,26 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     const int nb = (int)ceil(nbf);
     const int kmax = a->kutu_sure[a->nsure - 1];
     double *S = tb->S, *C = tb->C;
-    int *idx = tb->idx;
     memset(S, 0, (size_t)(nb + kmax + 1) * sizeof(double));
     memset(C, 0, (size_t)(nb + kmax + 1) * sizeof(double));
 
-    /* Faz kutusu indeksi hesaplama (SIMD) */
-    #pragma omp simd
-    for (int i = 0; i < m; i++) {
-        double u = (tt[i] - t_ref) * f;
-        u -= floor(u);
-        int b = (int)(u * nbf);
-        idx[i] = (b >= nb) ? (nb - 1) : b;
-    }
-
-    /* Saçılımlı toplama (i = 0'dan başlar) */
-    for (int i = 0; i < m; i++) {
-        int b = idx[i];
-        S[b + 1] += x[i];
-        C[b + 1] += 1.0;
+    /* Faz kutusu indeksi (SIMD) + L1 önbellek dostu 256'lık bloklarla saçılımlı toplama */
+    int idx_blk[256];
+    for (int i0 = 0; i0 < m; i0 += 256) {
+        int lim = (i0 + 256 < m) ? 256 : (m - i0);
+        #pragma omp simd
+        for (int t = 0; t < lim; t++) {
+            double u = (tt[i0 + t] - t_ref) * f;
+            /* u >= 0 olduğundan (double)(int)u, floor(u) ile eşittir ve GCC vektörleştirmesini açar */
+            u -= (double)(int)u;
+            int b = (int)(u * nbf);
+            idx_blk[t] = (b >= nb) ? (nb - 1) : b;
+        }
+        for (int t = 0; t < lim; t++) {
+            int b = idx_blk[t];
+            S[b + 1] += x[i0 + t];
+            C[b + 1] += 1.0;
+        }
     }
 
     /* Halka sarması için ilk kmax kutuyu sona kopyala, sonra önek toplamı al. */
@@ -217,7 +219,7 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
 
     const double N = (double)m;
     double en = 0.0;
-    *j_en = -1;
+    if (j_en) *j_en = -1;
     for (int d = 0; d < a->nsure; d++) {
         int k = a->kutu_sure[d];
         if (k > a->qmax * nb) break;
@@ -232,14 +234,19 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
             en_d = (guc > en_d) ? guc : en_d;
         }
         if (en_d > en) {
-            for (int j = 0; j < nb; j++) {
-                double s = S[j + k] - S[j];
-                double r = C[j + k] - C[j];
-                if (s < 0.0 && r >= 3.0 && r < N) {
-                    double q = r * (N - r);
-                    if (s * s > en * q) {
-                        en = (s * s) / q;
-                        *j_en = j; *d_en = d; *s_en = s; *r_en = r;
+            if (!j_en) {
+                /* Ana periyot taramasında yalnız en iyi güç gerekli; 2. skaler taramayı atla */
+                en = en_d;
+            } else {
+                for (int j = 0; j < nb; j++) {
+                    double s = S[j + k] - S[j];
+                    double r = C[j + k] - C[j];
+                    if (s < 0.0 && r >= 3.0 && r < N) {
+                        double q = r * (N - r);
+                        if (s * s > en * q) {
+                            en = (s * s) / q;
+                            *j_en = j; *d_en = d; *s_en = s; *r_en = r;
+                        }
                     }
                 }
             }
@@ -306,8 +313,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Tampon *tb_havuz
     for (int k = 0; k < nf; k++) {
         Tampon *tb = &tb_havuz[omp_get_thread_num()];
         double P = 1.0 / (fmin * exp(k * lnadim));
-        int j, d; double s, r;
-        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, tb, &j, &d, &s, &r));
+        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, tb, NULL, NULL, NULL, NULL));
     }
 
     #pragma omp taskloop num_tasks(4 * nt)
@@ -346,7 +352,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c, Tampon *tb_havuz
 
     Tampon *tb_son = &tb_havuz[omp_get_thread_num()];
     double P = 1.0 / (fmin * exp(k_en * lnadim));
-    int j, d; double s, r;
+    int j = 0, d = 0; double s = 0.0, r = 0.0;
     bls_periyot(tt, x, m, P, a, tb_son, &j, &d, &s, &r);
     if (j < 0) { j = 0; d = 0; }
     int kk = a->kutu_sure[d];
@@ -385,11 +391,9 @@ static void hepsini_isle(void *arg)
     int nb_ust = (int)ceil(is->a->pmax / is->a->kutu_gun) + 2;
     size_t kap = (size_t)(nb_ust + kmax + 2);
 
-    int n_maks = 0;
     YildizMaliyet *sira = malloc((size_t)is->m * sizeof *sira);
     for (int k = 0; k < is->m; k++) {
         int n = is->y[k].n;
-        if (n > n_maks) n_maks = n;
         double T = (n > 1) ? (is->y[k].t[n - 1] - is->y[k].t[0]) : 0.0;
         sira[k].idx = k;
         sira[k].maliyet = (double)n * T;
@@ -397,17 +401,14 @@ static void hepsini_isle(void *arg)
     if (is->m > 1)
         qsort(sira, (size_t)is->m, sizeof *sira, lpt_karsilastir);
 
-    size_t n_kap = n_maks > 0 ? (size_t)n_maks : 1;
-
     int max_p = omp_get_max_threads();
     Tampon *tb_havuz = malloc((size_t)max_p * sizeof *tb_havuz);
 
     #pragma omp parallel
     {
         int tid = omp_get_thread_num();
-        tb_havuz[tid].S   = malloc(kap * sizeof(double));
-        tb_havuz[tid].C   = malloc(kap * sizeof(double));
-        tb_havuz[tid].idx = malloc(n_kap * sizeof(int));
+        tb_havuz[tid].S = malloc(kap * sizeof(double));
+        tb_havuz[tid].C = malloc(kap * sizeof(double));
         #pragma omp barrier
 
         #pragma omp single
@@ -421,7 +422,6 @@ static void hepsini_isle(void *arg)
 
         free(tb_havuz[tid].S);
         free(tb_havuz[tid].C);
-        free(tb_havuz[tid].idx);
     }
 
     free(tb_havuz);
