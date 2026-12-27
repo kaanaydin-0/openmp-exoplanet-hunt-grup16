@@ -11,3 +11,15 @@ __pycache__/
 toi.csv
 grup*_tic.txt
 katalog_*.csv
+
+# IDE ayarlari
+.idea/
+.vscode/
+
+# Strateji ikilileri ve yerel test araclari
+kod/bls_z*
+kod/bls_i*
+*.o
+*_paralel.csv
+kod/*_z[1-4]*.csv
+kod/test.sh
