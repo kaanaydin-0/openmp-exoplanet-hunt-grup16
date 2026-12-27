@@ -129,31 +129,85 @@ static double secim_d(double *a, int n, int k)   /* secim()'in double sürümü 
 
 /* Kayan medyanla normalize eder, parlamaları atar, ortalamayı sıfırlar.
  * Çıktı: tt[], x[] (en çok n eleman), dönüş: kalan nokta sayısı. */
+// y->t artan sıralı
+static int alt_sinir(const double *t, int n, double hedef)
+    {
+        int lo = 0, hi = n;
+        while (lo < hi) {
+          int mid = lo + (hi - lo) / 2;
+          if (t[mid] < hedef) lo = mid + 1;
+          else hi = mid;
+          }
+        return lo;
+    }
+static int ust_sinir(const double *t, int n, double hedef)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (t[mid] <= hedef) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+//kayan medyanla normalize, parlama atışı, ortalama sıfırlanması
 static int detrend(const Yildiz *y, double W, double *tt, float *x)
 {
-    int n = y->n, lo = 0, hi = 0, m = 0;
-    float *tampon = malloc((size_t)n * sizeof(float));
+    int n = y->n;
+    float *ham_x = malloc((size_t)n * sizeof(float));
+
     /* TODO(OpenMP) [İ4]: her noktanın medyanı bağımsızdır. Sıkıştırma (m++) ve iki işaretçi
      * (lo, hi) döngüyü sıralı yapar: önce x[i]'yi paralel hesaplayıp sonra sıkıştırın. */
-    for (int i = 0; i < n; i++) {
-        while (y->t[lo] < y->t[i] - 0.5 * W) lo++;
-        while (hi < n && y->t[hi] <= y->t[i] + 0.5 * W) hi++;
-        int w = hi - lo;
-        memcpy(tampon, y->f + lo, (size_t)w * sizeof(float));
-        float med = secim(tampon, w, w / 2);
-        float v = y->f[i] / med - 1.0f;
-        if (isfinite(v)) { tt[m] = y->t[i]; x[m] = v; m++; }
+    int nt = omp_get_num_threads();
+    float **tamponlar = malloc((size_t)nt * sizeof(*tamponlar));
+    for (int t=0; t<nt; t++) {
+      tamponlar[t] = malloc((size_t)n * sizeof(float));
     }
+    //iç içe paralellik oluşturmamak için taskloop kullanıldı
+    #pragma omp taskloop num_tasks(4*nt)
+    for (int i = 0; i < n; i++) {
+        float *tp=tamponlar[omp_get_thread_num()];
+        int lo = alt_sinir(y->t, n, y->t[i]-0.5*W);
+        int hi = ust_sinir(y->t, n, y->t[i]+0.5*W);
+        int w = hi-lo;
+        memcpy(tp, y->f+lo, (size_t)w * sizeof(float));
+        float med = secim(tp, w, w/2);
+        ham_x[i] = y->f[i]/med-1.0f;
+    }
+    for (int t=0; t<nt; t++) {
+      free(tamponlar[t]);
+    }
+    free(tamponlar);
+
+    int m=0;
+    for(int i=0; i<n; i++) {
+      if(isfinite(ham_x[i])){
+        tt[m] = y->t[i];
+        x[m] = ham_x[i];
+        m++;
+      }
+    }
+    free(ham_x);
+
     /* Yukarı yönlü aykırı değerler (parlama): 4 × 1,4826 × MAD üstü atılır. */
-    for (int i = 0; i < m; i++) tampon[i] = fabsf(x[i]);
-    float sig = 1.4826f * secim(tampon, m, m / 2);
-    int k = 0;
-    double toplam = 0.0;
-    for (int i = 0; i < m; i++)
-        if (x[i] < 4.0f * sig) { tt[k] = tt[i]; x[k] = x[i]; toplam += x[i]; k++; }
-    float ort = (float)(toplam / k);
-    for (int i = 0; i < k; i++) x[i] -= ort;
+    float *tampon = malloc((size_t)m * sizeof(float));
+    for (int i=0; i<m; i++) tampon[i] = fabsf(x[i]);
+    float sig = 1.4826f * secim(tampon,m,m/2);
     free(tampon);
+
+    int k=0;
+    double toplam = 0.0;
+    for (int i=0; i<m; i++) {
+      if(x[i] < 4.0f*sig){
+        tt[k]=tt[i];
+        x[k]=x[i];
+        toplam += x[i];
+        k++;
+      }
+    }
+    float ort= (float)(toplam/k);
+    for(int i=0; i<k; i++) x[i]-=ort;
+
     return k;
 }
 
